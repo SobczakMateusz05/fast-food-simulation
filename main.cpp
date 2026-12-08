@@ -1,11 +1,15 @@
 #include "config.h"
 #include "console.h"
+#include "processes.h"
 
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 
 int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--rola") {
+        return run_role(argv[2]);
+    }
     if (argc == 2 && std::string(argv[1]) == "--help") {
         print_help();
         return EXIT_SUCCESS;
@@ -17,6 +21,8 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
         print_config(*config);
+        std::cout.flush();
+        return run_restaurant();
     } catch (const std::invalid_argument& error) {
         std::cerr << "Błąd konfiguracji: " << error.what() << "\nUżyj --help.\n";
         return EXIT_FAILURE;
@@ -24,5 +30,4 @@ int main(int argc, char* argv[]) {
         std::cerr << "Błąd uruchomienia: " << error.what() << '\n';
         return EXIT_FAILURE;
     }
-    return EXIT_SUCCESS;
 }
