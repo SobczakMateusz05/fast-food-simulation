@@ -7,8 +7,12 @@
 #include <stdexcept>
 
 int main(int argc, char* argv[]) {
-    if (argc == 3 && std::string(argv[1]) == "--rola") {
-        return run_role(argv[2]);
+    if (argc > 1 && std::string(argv[1]) == "--rola") {
+        if (argc != 5) {
+            std::cerr << "Rola wymaga dwóch identyfikatorów IPC.\n";
+            return EXIT_FAILURE;
+        }
+        return run_role(argv[2], argv[3], argv[4]);
     }
     if (argc == 2 && std::string(argv[1]) == "--help") {
         print_help();
