@@ -7,6 +7,9 @@
 #include <sys/shm.h>
 
 namespace {
+    constexpr unsigned short state_semaphore = 0;
+    constexpr unsigned short log_semaphore = 1;
+
     union semun {
         int val;
         semid_ds* buf;
@@ -31,9 +34,9 @@ namespace {
         return true;
     }
 
-    bool change_semaphore(int semaphore_id, short change) {
+    bool change_semaphore(int semaphore_id, unsigned short number, short change) {
         // SEM_UNDO zwalnia blokadę, także gdy proces zakończy się przed odblokowaniem.
-        sembuf operation{0, change, SEM_UNDO};
+        sembuf operation{number, change, SEM_UNDO};
         while (semop(semaphore_id, &operation, 1) == -1) {
             if (errno != EINTR) {
                 std::perror("semop");
@@ -57,16 +60,17 @@ bool create_ipc(IpcResources& ipc) {
     }
     new (ipc.state) SharedState{0};
 
-    ipc.semaphore_id = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+    ipc.semaphore_id = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
     if (ipc.semaphore_id == -1) {
         std::perror("semget");
         return false;
     }
 
-    semun initial_value{};
-    initial_value.val = 1;
-    if (semctl(ipc.semaphore_id, 0, SETVAL, initial_value) == -1) {
-        std::perror("semctl SETVAL");
+    unsigned short initial_values[]{1, 1};
+    semun settings{};
+    settings.array = initial_values;
+    if (semctl(ipc.semaphore_id, 0, SETALL, settings) == -1) {
+        std::perror("semctl SETALL");
         return false;
     }
     return true;
@@ -94,10 +98,18 @@ bool count_completed_role(int shared_id, int semaphore_id) {
         return false;
     }
 
-    bool success = change_semaphore(semaphore_id, -1);
+    bool success = change_semaphore(semaphore_id, state_semaphore, -1);
     if (success) {
         ++state->completed_roles;
-        success = change_semaphore(semaphore_id, 1);
+        success = change_semaphore(semaphore_id, state_semaphore, 1);
     }
     return detach_state(state) && success;
+}
+
+bool lock_log(int semaphore_id) {
+    return change_semaphore(semaphore_id, log_semaphore, -1);
+}
+
+bool unlock_log(int semaphore_id) {
+    return change_semaphore(semaphore_id, log_semaphore, 1);
 }
