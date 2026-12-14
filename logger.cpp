@@ -1,22 +1,13 @@
 #include "logger.h"
 #include "ipc.h"
+#include "timing.h"
 
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <time.h>
 #include <unistd.h>
 
 namespace {
-    long long monotonic_ms() {
-        timespec now{};
-        if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
-            std::perror("clock_gettime");
-            return -1;
-        }
-        return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
-    }
-
     bool write_event(const Logger& logger, const char* role, const char* event) {
         const long long now = monotonic_ms();
         if (now == -1) {

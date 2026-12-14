@@ -3,6 +3,8 @@
 #include "exit_codes.h"
 #include "ipc.h"
 #include "logger.h"
+#include "timing.h"
+#include "visits.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -10,12 +12,16 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
+#include <random>
 #include <sstream>
 #include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+    constexpr long long simulated_minute_ms = 10;
+
     bool read_number(const char* text, long long& number) {
         char* end = nullptr;
         errno = 0;
@@ -41,7 +47,7 @@ namespace {
         message << "Start symulacji. Godziny=" << config.opening_time << "–" << config.closing_time
                 << ", limit lokalu=" << config.capacity << ", wizyty=" << config.visits
                 << ", limit procesów=" << config.process_limit << ", ziarno=" << config.seed
-                << ", pojemności P1–P9:";
+                << ", skala czasu=" << simulated_minute_ms << " ms/min, pojemności P1–P9:";
         for (const int capacity : config.containers) {
             message << ' ' << capacity;
         }
@@ -65,16 +71,25 @@ namespace {
         }
     }
 
-    int wait_for_children(std::vector<pid_t>& children, const sigset_t& signals) {
+    bool reap_children(std::vector<pid_t>& children) {
         while (!children.empty()) {
             int status = 0;
             const pid_t child = waitpid(-1, &status, WNOHANG);
-            if (child > 0) {
-                children.erase(std::find(children.begin(), children.end(), child));
-                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                    std::printf("Kierownik: PID %ld zakończony poprawnie.\n", static_cast<long>(child));
+            if (child == 0) {
+                break;
+            }
+            if (child == -1) {
+                if (errno == EINTR) {
                     continue;
                 }
+                std::perror("waitpid");
+                return false;
+            }
+
+            children.erase(std::find(children.begin(), children.end(), child));
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                std::printf("Kierownik: PID %ld zakończony poprawnie.\n", static_cast<long>(child));
+            } else {
                 if (WIFEXITED(status)) {
                     std::fprintf(stderr, "Kierownik: PID %ld zakończony z kodem %d.\n",
                                  static_cast<long>(child), WEXITSTATUS(status));
@@ -82,68 +97,127 @@ namespace {
                     std::fprintf(stderr, "Kierownik: PID %ld zakończony sygnałem %d.\n",
                                  static_cast<long>(child), WTERMSIG(status));
                 }
-                return EXIT_FAILURE;
-            }
-            if (child == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                std::perror("waitpid");
-                return EXIT_FAILURE;
-            }
-
-            const int signal = sigwaitinfo(&signals, nullptr);
-            if (signal == SIGINT || signal == SIGTERM) {
-                return 128 + signal;
-            }
-            if (signal == -1 && errno != EINTR) {
-                std::perror("sigwaitinfo");
-                return EXIT_FAILURE;
+                return false;
             }
         }
-        return EXIT_SUCCESS;
+        return true;
     }
 
-    bool start_children(
-        const std::vector<const char*>& roles, std::vector<pid_t>& children,
-        const sigset_t& previous_signals, const IpcResources& ipc, const Logger& logger
-    ) {
+    struct ChildContext {
+        const sigset_t& previous_signals;
+        const IpcResources& ipc;
+        const Logger& logger;
+        long long closing_ms;
+    };
+
+    bool start_child(const char* role, int group, std::vector<pid_t>& children, const ChildContext& context) {
         char shared_id[32];
         char semaphore_id[32];
         char log_fd[32];
         char log_start[32];
-        std::snprintf(shared_id, sizeof(shared_id), "%d", ipc.shared_id);
-        std::snprintf(semaphore_id, sizeof(semaphore_id), "%d", ipc.semaphore_id);
-        std::snprintf(log_fd, sizeof(log_fd), "%d", logger.fd);
-        std::snprintf(log_start, sizeof(log_start), "%lld", logger.start_ms);
+        char closing[32];
+        char group_size[32];
+        std::snprintf(shared_id, sizeof(shared_id), "%d", context.ipc.shared_id);
+        std::snprintf(semaphore_id, sizeof(semaphore_id), "%d", context.ipc.semaphore_id);
+        std::snprintf(log_fd, sizeof(log_fd), "%d", context.logger.fd);
+        std::snprintf(log_start, sizeof(log_start), "%lld", context.logger.start_ms);
+        std::snprintf(closing, sizeof(closing), "%lld", context.closing_ms);
+        std::snprintf(group_size, sizeof(group_size), "%d", group);
 
-        for (const char* role : roles) {
-            const pid_t child = fork();
-            if (child == -1) {
-                std::perror("fork");
-                return false;
-            }
-            if (child == 0) {
-                if (sigprocmask(SIG_SETMASK, &previous_signals, nullptr) == -1) {
-                    std::perror("sigprocmask");
-                    _exit(role_start_failed);
-                }
-                execl(
-                    "/proc/self/exe", "fast-food", "--rola", role, shared_id, semaphore_id, log_fd, log_start,
-                    static_cast<char*>(nullptr)
-                );
-                std::perror("execl");
+        // Zostaw miejsce na PID przed fork, żeby po uruchomieniu móc go od razu zapisać.
+        try {
+            children.push_back(0);
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "Brak pamięci na zapis PID potomka.\n");
+            return false;
+        }
+        const pid_t child = fork();
+        if (child == -1) {
+            std::perror("fork");
+            children.pop_back();
+            return false;
+        }
+        if (child == 0) {
+            if (sigprocmask(SIG_SETMASK, &context.previous_signals, nullptr) == -1) {
+                std::perror("sigprocmask");
                 _exit(role_start_failed);
             }
-            children.push_back(child);
+            execl(
+                "/proc/self/exe", "fast-food", "--rola", role, shared_id, semaphore_id,
+                log_fd, log_start, closing, group_size, static_cast<char*>(nullptr)
+            );
+            std::perror("execl");
+            _exit(role_start_failed);
         }
+        children.back() = child;
         return true;
+    }
+
+    int minutes_since_midnight(const std::string& time) {
+        return std::stoi(time.substr(0, 2)) * 60 + std::stoi(time.substr(3));
+    }
+
+    long long next_arrival(const ChildContext& context, const Config& config, int index, std::mt19937& random) {
+        // Każda wizyta ma osobny przedział dnia i losowy moment w jego obrębie.
+        const long long duration = context.closing_ms - context.logger.start_ms;
+        const long long first = duration * index / config.visits;
+        const long long last = duration * (index + 1LL) / config.visits;
+        std::uniform_int_distribution<long long> delay(first, std::max(first, last - 1));
+        return context.logger.start_ms + delay(random);
+    }
+
+    int run_visits(const Config& config, std::vector<pid_t>& children, const sigset_t& signals,
+                   const ChildContext& context, int& launched) {
+        std::mt19937 random(config.seed);
+        std::uniform_int_distribution<int> group_size(1, std::min(max_group_size, config.capacity));
+        long long next = next_arrival(context, config, launched, random);
+
+        while (reap_children(children)) {
+            const long long now = monotonic_ms();
+            if (now == -1) {
+                return EXIT_FAILURE;
+            }
+
+            int signal;
+            if (now >= context.closing_ms) {
+                if (children.empty()) {
+                    return EXIT_SUCCESS;
+                }
+                signal = sigwaitinfo(&signals, nullptr);
+            } else {
+                const bool can_launch = launched < config.visits
+                    && children.size() < static_cast<std::size_t>(config.process_limit - 1);
+                const bool arrival_due = can_launch && now >= next;
+                const long long deadline = can_launch ? next : context.closing_ms;
+                const timespec remaining = milliseconds(std::max(0LL, deadline - now));
+                signal = sigtimedwait(&signals, nullptr, &remaining);
+                if (arrival_due && signal == -1 && errno == EAGAIN) {
+                    if (!start_child("klient", group_size(random), children, context)) {
+                        return EXIT_FAILURE;
+                    }
+                    ++launched;
+                    if (launched < config.visits) {
+                        next = next_arrival(context, config, launched, random);
+                    }
+                    continue;
+                }
+            }
+
+            if (signal == SIGINT || signal == SIGTERM) {
+                return 128 + signal;
+            }
+            if (signal == -1 && errno != EINTR && errno != EAGAIN) {
+                std::perror("sigwaitinfo/sigtimedwait");
+                return EXIT_FAILURE;
+            }
+        }
+        return EXIT_FAILURE;
     }
 } // namespace
 
 int run_role(
     const std::string& role, const char* shared_id, const char* semaphore_id,
-    const char* log_fd, const char* log_start
+    const char* log_fd, const char* log_start, const char* closing, const char* group_size
 ) {
     if (role != "kucharz" && role != "kasa" && role != "klient") {
         std::fprintf(stderr, "Nieznana rola: %s\n", role.c_str());
@@ -162,13 +236,24 @@ int run_role(
         std::fprintf(stderr, "Nieprawidłowe dane loggera dla roli %s.\n", role.c_str());
         return role_log_failed;
     }
+    long long closing_ms = 0;
+    int group = 0;
+    if (!read_number(closing, closing_ms) || closing_ms <= logger.start_ms || !read_id(group_size, group)
+        || (role == "klient" && (group < 1 || group > max_group_size))
+        || (role != "klient" && group != 0)) {
+        std::fprintf(stderr, "Nieprawidłowe dane wizyty dla roli %s.\n", role.c_str());
+        return role_start_failed;
+    }
     if (!log_event(logger, role.c_str(), "Start roli")) {
         close_log(logger);
         return role_log_failed;
     }
 
-    const bool counted = count_completed_role(shared_memory, semaphore);
-    const bool logged = log_event(logger, role.c_str(), counted ? "Zakończenie roli" : "Błąd IPC roli");
+    const bool finished = role == "klient"
+        ? visit_restaurant(shared_memory, logger, group, closing_ms)
+        : sleep_until(closing_ms);
+    const bool counted = finished && count_completed_role(shared_memory, semaphore);
+    const bool logged = log_event(logger, role.c_str(), counted ? "Zakończenie roli" : "Błąd wykonania roli");
     const bool closed = close_log(logger);
     if (!counted) {
         return role_ipc_failed;
@@ -182,10 +267,11 @@ int run_role(
 }
 
 int run_restaurant(const Config& config) {
-    const std::vector<const char*> roles{"kucharz", "kasa", "kasa", "kasa", "kasa", "klient"};
+    const char* roles[]{"kucharz", "kasa", "kasa", "kasa", "kasa"};
     std::vector<pid_t> children;
-    children.reserve(roles.size());
+    children.reserve(5);
     const std::string first_event = config_message(config);
+    const int minutes = minutes_since_midnight(config.closing_time) - minutes_since_midnight(config.opening_time);
 
     sigset_t signals;
     if (sigemptyset(&signals) == -1 || sigaddset(&signals, SIGCHLD) == -1
@@ -202,13 +288,21 @@ int run_restaurant(const Config& config) {
     IpcResources ipc;
     Logger logger;
     int result = EXIT_FAILURE;
-    if (create_ipc(ipc) && init_log(logger)) {
+    int launched = 0;
+    if (create_ipc(ipc, config.capacity) && init_log(logger)) {
         std::printf("Kierownik: IPC shmid=%d semid=%d\n", ipc.shared_id, ipc.semaphore_id);
         std::fflush(stdout);
         logger.semaphore_id = ipc.semaphore_id;
-        if (log_event(logger, "kierownik", first_event.c_str())
-            && start_children(roles, children, previous_signals, ipc, logger)) {
-            result = wait_for_children(children, signals);
+        const ChildContext context{previous_signals, ipc, logger, logger.start_ms + minutes * simulated_minute_ms};
+        bool started = log_event(logger, "kierownik", first_event.c_str());
+        for (const char* role : roles) {
+            if (!started) {
+                break;
+            }
+            started = start_child(role, 0, children, context);
+        }
+        if (started) {
+            result = run_visits(config, children, signals, context, launched);
         }
     }
 
@@ -216,10 +310,12 @@ int run_restaurant(const Config& config) {
     // Po zakończeniu potomków tylko kierownik dopisuje ostatnie wpisy.
     logger.semaphore_id = -1;
     if (result == EXIT_SUCCESS) {
-        char event[64];
-        std::snprintf(event, sizeof(event), "wspólny licznik = %d", ipc.state->completed_roles);
+        char event[128];
+        std::snprintf(event, sizeof(event), "Przyjścia: zaplanowane=%d, uruchomione=%d", config.visits, launched);
+        const bool logged_arrivals = log_event(logger, "kierownik", event);
+        std::snprintf(event, sizeof(event), "wspólny licznik = %lld", ipc.state->completed_roles);
         std::printf("Kierownik: %s\n", event);
-        if (!log_event(logger, "kierownik", event)) {
+        if (!log_event(logger, "kierownik", event) || !logged_arrivals || ipc.state->people_inside != 0) {
             result = EXIT_FAILURE;
         }
     }

@@ -1,4 +1,5 @@
 #include "ipc.h"
+#include "timing.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -9,6 +10,7 @@
 namespace {
     constexpr unsigned short state_semaphore = 0;
     constexpr unsigned short log_semaphore = 1;
+    constexpr unsigned short first_entry_gate = 2;
 
     union semun {
         int val;
@@ -17,21 +19,8 @@ namespace {
         seminfo* __buf;
     };
 
-    SharedState* attach_state(int shared_id) {
-        void* address = shmat(shared_id, nullptr, 0);
-        if (address == reinterpret_cast<void*>(-1)) {
-            std::perror("shmat");
-            return nullptr;
-        }
-        return static_cast<SharedState*>(address);
-    }
-
-    bool detach_state(SharedState* state) {
-        if (shmdt(state) == -1) {
-            std::perror("shmdt");
-            return false;
-        }
-        return true;
+    unsigned short entry_gate(int group_size) {
+        return first_entry_gate + group_size - 1;
     }
 
     bool change_semaphore(int semaphore_id, unsigned short number, short change) {
@@ -47,7 +36,24 @@ namespace {
     }
 } // namespace
 
-bool create_ipc(IpcResources& ipc) {
+SharedState* attach_state(int shared_id) {
+    void* address = shmat(shared_id, nullptr, 0);
+    if (address == reinterpret_cast<void*>(-1)) {
+        std::perror("shmat");
+        return nullptr;
+    }
+    return static_cast<SharedState*>(address);
+}
+
+bool detach_state(SharedState* state) {
+    if (shmdt(state) == -1) {
+        std::perror("shmdt");
+        return false;
+    }
+    return true;
+}
+
+bool create_ipc(IpcResources& ipc, int capacity) {
     ipc.shared_id = shmget(IPC_PRIVATE, sizeof(SharedState), IPC_CREAT | 0600);
     if (ipc.shared_id == -1) {
         std::perror("shmget");
@@ -58,15 +64,18 @@ bool create_ipc(IpcResources& ipc) {
     if (ipc.state == nullptr) {
         return false;
     }
-    new (ipc.state) SharedState{0};
+    new (ipc.state) SharedState{0, 0, capacity};
 
-    ipc.semaphore_id = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+    ipc.semaphore_id = semget(IPC_PRIVATE, first_entry_gate + max_group_size, IPC_CREAT | 0600);
     if (ipc.semaphore_id == -1) {
         std::perror("semget");
         return false;
     }
 
-    unsigned short initial_values[]{1, 1};
+    unsigned short initial_values[first_entry_gate + max_group_size]{1, 1};
+    for (int group = 1; group <= max_group_size; ++group) {
+        initial_values[entry_gate(group)] = group > capacity;
+    }
     semun settings{};
     settings.array = initial_values;
     if (semctl(ipc.semaphore_id, 0, SETALL, settings) == -1) {
@@ -74,6 +83,54 @@ bool create_ipc(IpcResources& ipc) {
         return false;
     }
     return true;
+}
+
+bool lock_state(int semaphore_id) {
+    return change_semaphore(semaphore_id, state_semaphore, -1);
+}
+
+bool unlock_state(int semaphore_id) {
+    return change_semaphore(semaphore_id, state_semaphore, 1);
+}
+
+bool update_entry_gates(int semaphore_id, int old_free, int new_free) {
+    // Bramka grupy ma wartość 0, gdy w lokalu są dla niej miejsca.
+    for (int group = 1; group <= max_group_size; ++group) {
+        if ((group <= old_free) == (group <= new_free)) {
+            continue;
+        }
+        semun settings{};
+        settings.val = group > new_free;
+        if (semctl(semaphore_id, entry_gate(group), SETVAL, settings) == -1) {
+            std::perror("semctl SETVAL bramka");
+            return false;
+        }
+    }
+    return true;
+}
+
+EntryWait wait_for_entry(int semaphore_id, int group_size, long long closing_ms) {
+    sembuf operation{entry_gate(group_size), 0, 0};
+    while (true) {
+        const long long now = monotonic_ms();
+        if (now == -1) {
+            return EntryWait::error;
+        }
+        if (now >= closing_ms) {
+            return EntryWait::closed;
+        }
+        const timespec remaining = milliseconds(closing_ms - now);
+        if (semtimedop(semaphore_id, &operation, 1, &remaining) == 0) {
+            return EntryWait::ready;
+        }
+        if (errno == EAGAIN) {
+            return EntryWait::closed;
+        }
+        if (errno != EINTR) {
+            std::perror("semtimedop bramka");
+            return EntryWait::error;
+        }
+    }
 }
 
 bool remove_ipc(const IpcResources& ipc) {
@@ -98,10 +155,10 @@ bool count_completed_role(int shared_id, int semaphore_id) {
         return false;
     }
 
-    bool success = change_semaphore(semaphore_id, state_semaphore, -1);
+    bool success = lock_state(semaphore_id);
     if (success) {
         ++state->completed_roles;
-        success = change_semaphore(semaphore_id, state_semaphore, 1);
+        success = unlock_state(semaphore_id);
     }
     return detach_state(state) && success;
 }
