@@ -1,9 +1,14 @@
 #pragma once
 
+#include "config.h"
+
 struct SharedState {
     long long completed_roles;
     int people_inside;
     int capacity;
+    std::array<int, container_count> container_limits;
+    std::array<int, container_count> stock;
+    std::uint32_t seed;
 };
 
 constexpr int max_group_size = 4;
@@ -16,7 +21,7 @@ struct IpcResources {
     SharedState* state = nullptr;
 };
 
-bool create_ipc(IpcResources& ipc, int capacity);
+bool create_ipc(IpcResources& ipc, const Config& config);
 bool remove_ipc(const IpcResources& ipc);
 SharedState* attach_state(int shared_id);
 bool detach_state(SharedState* state);

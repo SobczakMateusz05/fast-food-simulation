@@ -2,6 +2,7 @@
 #include "config.h"
 #include "exit_codes.h"
 #include "ipc.h"
+#include "kitchen.h"
 #include "logger.h"
 #include "timing.h"
 #include "visits.h"
@@ -249,9 +250,14 @@ int run_role(
         return role_log_failed;
     }
 
-    const bool finished = role == "klient"
-        ? visit_restaurant(shared_memory, logger, group, closing_ms)
-        : sleep_until(closing_ms);
+    bool finished;
+    if (role == "kucharz") {
+        finished = run_kitchen(shared_memory, logger, closing_ms);
+    } else if (role == "klient") {
+        finished = visit_restaurant(shared_memory, logger, group, closing_ms);
+    } else {
+        finished = sleep_until(closing_ms);
+    }
     const bool counted = finished && count_completed_role(shared_memory, semaphore);
     const bool logged = log_event(logger, role.c_str(), counted ? "Zakończenie roli" : "Błąd wykonania roli");
     const bool closed = close_log(logger);
@@ -289,7 +295,7 @@ int run_restaurant(const Config& config) {
     Logger logger;
     int result = EXIT_FAILURE;
     int launched = 0;
-    if (create_ipc(ipc, config.capacity) && init_log(logger)) {
+    if (create_ipc(ipc, config) && init_log(logger)) {
         std::printf("Kierownik: IPC shmid=%d semid=%d\n", ipc.shared_id, ipc.semaphore_id);
         std::fflush(stdout);
         logger.semaphore_id = ipc.semaphore_id;

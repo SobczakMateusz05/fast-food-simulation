@@ -53,7 +53,7 @@ bool detach_state(SharedState* state) {
     return true;
 }
 
-bool create_ipc(IpcResources& ipc, int capacity) {
+bool create_ipc(IpcResources& ipc, const Config& config) {
     ipc.shared_id = shmget(IPC_PRIVATE, sizeof(SharedState), IPC_CREAT | 0600);
     if (ipc.shared_id == -1) {
         std::perror("shmget");
@@ -64,7 +64,7 @@ bool create_ipc(IpcResources& ipc, int capacity) {
     if (ipc.state == nullptr) {
         return false;
     }
-    new (ipc.state) SharedState{0, 0, capacity};
+    new (ipc.state) SharedState{0, 0, config.capacity, config.containers, {}, config.seed};
 
     ipc.semaphore_id = semget(IPC_PRIVATE, first_entry_gate + max_group_size, IPC_CREAT | 0600);
     if (ipc.semaphore_id == -1) {
@@ -74,7 +74,7 @@ bool create_ipc(IpcResources& ipc, int capacity) {
 
     unsigned short initial_values[first_entry_gate + max_group_size]{1, 1};
     for (int group = 1; group <= max_group_size; ++group) {
-        initial_values[entry_gate(group)] = group > capacity;
+        initial_values[entry_gate(group)] = group > config.capacity;
     }
     semun settings{};
     settings.array = initial_values;
