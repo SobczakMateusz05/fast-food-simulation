@@ -4,6 +4,7 @@
 #include "ipc.h"
 #include "kitchen.h"
 #include "logger.h"
+#include "orders.h"
 #include "timing.h"
 #include "visits.h"
 
@@ -111,19 +112,25 @@ namespace {
         long long closing_ms;
     };
 
-    bool start_child(const char* role, int group, std::vector<pid_t>& children, const ChildContext& context) {
+    bool start_child(
+        const char* role, int number, int visit, std::vector<pid_t>& children, const ChildContext& context
+    ) {
         char shared_id[32];
         char semaphore_id[32];
         char log_fd[32];
         char log_start[32];
         char closing[32];
-        char group_size[32];
+        char role_number[32];
+        char queue_id[32];
+        char visit_number[32];
         std::snprintf(shared_id, sizeof(shared_id), "%d", context.ipc.shared_id);
         std::snprintf(semaphore_id, sizeof(semaphore_id), "%d", context.ipc.semaphore_id);
         std::snprintf(log_fd, sizeof(log_fd), "%d", context.logger.fd);
         std::snprintf(log_start, sizeof(log_start), "%lld", context.logger.start_ms);
         std::snprintf(closing, sizeof(closing), "%lld", context.closing_ms);
-        std::snprintf(group_size, sizeof(group_size), "%d", group);
+        std::snprintf(role_number, sizeof(role_number), "%d", number);
+        std::snprintf(queue_id, sizeof(queue_id), "%d", context.ipc.queue_id);
+        std::snprintf(visit_number, sizeof(visit_number), "%d", visit);
 
         // Zostaw miejsce na PID przed fork, żeby po uruchomieniu móc go od razu zapisać.
         try {
@@ -145,7 +152,7 @@ namespace {
             }
             execl(
                 "/proc/self/exe", "fast-food", "--rola", role, shared_id, semaphore_id,
-                log_fd, log_start, closing, group_size, static_cast<char*>(nullptr)
+                log_fd, log_start, closing, role_number, queue_id, visit_number, static_cast<char*>(nullptr)
             );
             std::perror("execl");
             _exit(role_start_failed);
@@ -172,6 +179,7 @@ namespace {
         std::mt19937 random(config.seed);
         std::uniform_int_distribution<int> group_size(1, std::min(max_group_size, config.capacity));
         long long next = next_arrival(context, config, launched, random);
+        bool cash_registers_closed = false;
 
         while (reap_children(children)) {
             const long long now = monotonic_ms();
@@ -181,6 +189,13 @@ namespace {
 
             int signal;
             if (now >= context.closing_ms) {
+                // Po Tk zostaw kasy czynne, aż wszyscy wpuszczeni klienci skończą.
+                if (!cash_registers_closed && children.size() == cash_register_count) {
+                    if (!close_cash_registers(context.ipc.queue_id)) {
+                        return EXIT_FAILURE;
+                    }
+                    cash_registers_closed = true;
+                }
                 if (children.empty()) {
                     return EXIT_SUCCESS;
                 }
@@ -193,7 +208,7 @@ namespace {
                 const timespec remaining = milliseconds(std::max(0LL, deadline - now));
                 signal = sigtimedwait(&signals, nullptr, &remaining);
                 if (arrival_due && signal == -1 && errno == EAGAIN) {
-                    if (!start_child("klient", group_size(random), children, context)) {
+                    if (!start_child("klient", group_size(random), launched + 1, children, context)) {
                         return EXIT_FAILURE;
                     }
                     ++launched;
@@ -218,7 +233,8 @@ namespace {
 
 int run_role(
     const std::string& role, const char* shared_id, const char* semaphore_id,
-    const char* log_fd, const char* log_start, const char* closing, const char* group_size
+    const char* log_fd, const char* log_start, const char* closing, const char* role_number,
+    const char* queue_id, const char* visit_number
 ) {
     if (role != "kucharz" && role != "kasa" && role != "klient") {
         std::fprintf(stderr, "Nieznana rola: %s\n", role.c_str());
@@ -227,7 +243,8 @@ int run_role(
 
     int shared_memory = -1;
     int semaphore = -1;
-    if (!read_id(shared_id, shared_memory) || !read_id(semaphore_id, semaphore)) {
+    int queue = -1;
+    if (!read_id(shared_id, shared_memory) || !read_id(semaphore_id, semaphore) || !read_id(queue_id, queue)) {
         std::fprintf(stderr, "Nieprawidłowe identyfikatory IPC dla roli %s.\n", role.c_str());
         return role_ipc_failed;
     }
@@ -238,10 +255,13 @@ int run_role(
         return role_log_failed;
     }
     long long closing_ms = 0;
-    int group = 0;
-    if (!read_number(closing, closing_ms) || closing_ms <= logger.start_ms || !read_id(group_size, group)
-        || (role == "klient" && (group < 1 || group > max_group_size))
-        || (role != "klient" && group != 0)) {
+    int number = 0;
+    int visit = 0;
+    if (!read_number(closing, closing_ms) || closing_ms <= logger.start_ms
+        || !read_id(role_number, number) || !read_id(visit_number, visit)
+        || (role == "klient" && (number < 1 || number > max_group_size || visit < 1))
+        || (role == "kasa" && (number < 1 || number > cash_register_count))
+        || (role == "kucharz" && number != 0)) {
         std::fprintf(stderr, "Nieprawidłowe dane wizyty dla roli %s.\n", role.c_str());
         return role_start_failed;
     }
@@ -254,9 +274,9 @@ int run_role(
     if (role == "kucharz") {
         finished = run_kitchen(shared_memory, logger, closing_ms);
     } else if (role == "klient") {
-        finished = visit_restaurant(shared_memory, logger, group, closing_ms);
+        finished = visit_restaurant(shared_memory, logger, number, closing_ms, queue, visit);
     } else {
-        finished = sleep_until(closing_ms);
+        finished = run_cash_register(shared_memory, logger, queue, number);
     }
     const bool counted = finished && count_completed_role(shared_memory, semaphore);
     const bool logged = log_event(logger, role.c_str(), counted ? "Zakończenie roli" : "Błąd wykonania roli");
@@ -273,9 +293,8 @@ int run_role(
 }
 
 int run_restaurant(const Config& config) {
-    const char* roles[]{"kucharz", "kasa", "kasa", "kasa", "kasa"};
     std::vector<pid_t> children;
-    children.reserve(5);
+    children.reserve(cash_register_count + 1);
     const std::string first_event = config_message(config);
     const int minutes = minutes_since_midnight(config.closing_time) - minutes_since_midnight(config.opening_time);
 
@@ -296,16 +315,14 @@ int run_restaurant(const Config& config) {
     int result = EXIT_FAILURE;
     int launched = 0;
     if (create_ipc(ipc, config) && init_log(logger)) {
-        std::printf("Kierownik: IPC shmid=%d semid=%d\n", ipc.shared_id, ipc.semaphore_id);
+        std::printf("Kierownik: IPC shmid=%d semid=%d msgid=%d\n", ipc.shared_id, ipc.semaphore_id, ipc.queue_id);
         std::fflush(stdout);
         logger.semaphore_id = ipc.semaphore_id;
         const ChildContext context{previous_signals, ipc, logger, logger.start_ms + minutes * simulated_minute_ms};
-        bool started = log_event(logger, "kierownik", first_event.c_str());
-        for (const char* role : roles) {
-            if (!started) {
-                break;
-            }
-            started = start_child(role, 0, children, context);
+        bool started = log_event(logger, "kierownik", first_event.c_str())
+            && start_child("kucharz", 0, 0, children, context);
+        for (int number = 1; started && number <= cash_register_count; ++number) {
+            started = start_child("kasa", number, 0, children, context);
         }
         if (started) {
             result = run_visits(config, children, signals, context, launched);

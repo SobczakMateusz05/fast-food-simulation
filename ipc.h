@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "orders.h"
 
 struct SharedState {
     long long completed_roles;
@@ -9,6 +10,8 @@ struct SharedState {
     std::array<int, container_count> container_limits;
     std::array<int, container_count> stock;
     std::uint32_t seed;
+    std::array<int, cash_register_count> waiting{};
+    int next_register = 0;
 };
 
 constexpr int max_group_size = 4;
@@ -18,6 +21,7 @@ enum class EntryWait { ready, closed, error };
 struct IpcResources {
     int shared_id = -1;
     int semaphore_id = -1;
+    int queue_id = -1;
     SharedState* state = nullptr;
 };
 
@@ -32,3 +36,5 @@ EntryWait wait_for_entry(int semaphore_id, int group_size, long long closing_ms)
 bool count_completed_role(int shared_id, int semaphore_id);
 bool lock_log(int semaphore_id);
 bool unlock_log(int semaphore_id);
+bool reserve_order_slot(int semaphore_id);
+bool release_order_slot(int semaphore_id);

@@ -1,6 +1,7 @@
 #include "visits.h"
 #include "ipc.h"
 #include "logger.h"
+#include "orders.h"
 #include "timing.h"
 
 #include <cstdio>
@@ -41,7 +42,9 @@ namespace {
         return unlock_state(logger.semaphore_id) ? result : Admission::error;
     }
 
-    bool run_visit(SharedState& state, const Logger& logger, int group, long long closing_ms) {
+    bool run_visit(
+        SharedState& state, const Logger& logger, int group, long long closing_ms, int queue_id, int visit_number
+    ) {
         Admission admission = try_enter(state, logger, group, closing_ms);
         if (admission == Admission::waiting) {
             char event[64];
@@ -71,7 +74,8 @@ namespace {
         }
 
         const long long now = monotonic_ms();
-        const bool finished = now != -1 && sleep_until(now + visit_duration_ms);
+        const bool finished = now != -1 && place_order(state, logger, queue_id, visit_number)
+            && sleep_until(now + visit_duration_ms);
         if (!lock_state(logger.semaphore_id)) {
             return false;
         }
@@ -81,12 +85,14 @@ namespace {
     }
 } // namespace
 
-bool visit_restaurant(int shared_id, const Logger& logger, int group, long long closing_ms) {
+bool visit_restaurant(
+    int shared_id, const Logger& logger, int group, long long closing_ms, int queue_id, int visit_number
+) {
     SharedState* state = attach_state(shared_id);
     if (state == nullptr) {
         return false;
     }
 
-    const bool success = run_visit(*state, logger, group, closing_ms);
+    const bool success = run_visit(*state, logger, group, closing_ms, queue_id, visit_number);
     return detach_state(state) && success;
 }

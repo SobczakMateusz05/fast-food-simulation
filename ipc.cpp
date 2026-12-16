@@ -1,9 +1,11 @@
 #include "ipc.h"
 #include "timing.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <new>
+#include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 
@@ -11,6 +13,7 @@ namespace {
     constexpr unsigned short state_semaphore = 0;
     constexpr unsigned short log_semaphore = 1;
     constexpr unsigned short first_entry_gate = 2;
+    constexpr unsigned short order_slots = first_entry_gate + max_group_size;
 
     union semun {
         int val;
@@ -66,16 +69,35 @@ bool create_ipc(IpcResources& ipc, const Config& config) {
     }
     new (ipc.state) SharedState{0, 0, config.capacity, config.containers, {}, config.seed};
 
-    ipc.semaphore_id = semget(IPC_PRIVATE, first_entry_gate + max_group_size, IPC_CREAT | 0600);
+    ipc.queue_id = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    if (ipc.queue_id == -1) {
+        std::perror("msgget");
+        return false;
+    }
+
+    msqid_ds queue_info{};
+    if (msgctl(ipc.queue_id, IPC_STAT, &queue_info) == -1) {
+        std::perror("msgctl IPC_STAT");
+        return false;
+    }
+    // Każde rozpoczęte zamówienie zajmuje najwyżej jeden komunikat naraz.
+    const auto slots = queue_info.msg_qbytes / sizeof(OrderData);
+    if (slots < cash_register_count) {
+        std::fprintf(stderr, "Kolejka komunikatów jest za mała do obsługi kas.\n");
+        return false;
+    }
+
+    ipc.semaphore_id = semget(IPC_PRIVATE, order_slots + 1, IPC_CREAT | 0600);
     if (ipc.semaphore_id == -1) {
         std::perror("semget");
         return false;
     }
 
-    unsigned short initial_values[first_entry_gate + max_group_size]{1, 1};
+    unsigned short initial_values[order_slots + 1]{1, 1};
     for (int group = 1; group <= max_group_size; ++group) {
         initial_values[entry_gate(group)] = group > config.capacity;
     }
+    initial_values[order_slots] = static_cast<unsigned short>(std::min<unsigned long>(slots, 64));
     semun settings{};
     settings.array = initial_values;
     if (semctl(ipc.semaphore_id, 0, SETALL, settings) == -1) {
@@ -135,6 +157,10 @@ EntryWait wait_for_entry(int semaphore_id, int group_size, long long closing_ms)
 
 bool remove_ipc(const IpcResources& ipc) {
     bool success = true;
+    if (ipc.queue_id != -1 && msgctl(ipc.queue_id, IPC_RMID, nullptr) == -1) {
+        std::perror("msgctl IPC_RMID");
+        success = false;
+    }
     if (ipc.semaphore_id != -1 && semctl(ipc.semaphore_id, 0, IPC_RMID) == -1) {
         std::perror("semctl IPC_RMID");
         success = false;
@@ -169,4 +195,12 @@ bool lock_log(int semaphore_id) {
 
 bool unlock_log(int semaphore_id) {
     return change_semaphore(semaphore_id, log_semaphore, 1);
+}
+
+bool reserve_order_slot(int semaphore_id) {
+    return change_semaphore(semaphore_id, order_slots, -1);
+}
+
+bool release_order_slot(int semaphore_id) {
+    return change_semaphore(semaphore_id, order_slots, 1);
 }

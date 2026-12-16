@@ -8,11 +8,11 @@
 
 int main(int argc, char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "--rola") {
-        if (argc != 9) {
+        if (argc != 11) {
             std::cerr << "Rola wymaga identyfikatorów IPC, danych loggera i danych wizyty.\n";
             return EXIT_FAILURE;
         }
-        return run_role(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
+        return run_role(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9], argv[10]);
     }
     if (argc == 2 && std::string(argv[1]) == "--help") {
         print_help();
