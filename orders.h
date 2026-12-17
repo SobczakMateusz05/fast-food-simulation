@@ -10,7 +10,7 @@ struct SharedState;
 constexpr int cash_register_count = 4;
 constexpr int active_cash_registers = 2;
 
-enum class OrderStage { order, price, unavailable, payment, receipt, closing };
+enum class OrderStage { order, price, unavailable, replacement, cancelled, payment, receipt, closing };
 
 struct OrderData {
     OrderStage stage;

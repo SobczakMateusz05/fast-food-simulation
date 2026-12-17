@@ -90,19 +90,26 @@ namespace {
         if (!lock_state(logger.semaphore_id)) {
             return false;
         }
-        --state.waiting[register_number - 1];
         char event[128];
-        std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
-                      register_number, static_cast<long>(order.client), state.waiting[register_number - 1]);
-        if (!log_event(logger, "kasa", event)) {
-            unlock_state(logger.semaphore_id);
-            return false;
+        if (order.stage == OrderStage::order) {
+            --state.waiting[register_number - 1];
+            std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
+                          register_number, static_cast<long>(order.client), state.waiting[register_number - 1]);
+            if (!log_event(logger, "kasa", event)) {
+                unlock_state(logger.semaphore_id);
+                return false;
+            }
         }
         for (int i = 0; i < container_count; ++i) {
             if (state.stock[i] < order.basket[i]) {
                 order.stage = OrderStage::unavailable;
                 order.amount = 0;
-                return unlock_state(logger.semaphore_id);
+                // Przy braku koszyk w odpowiedzi zawiera aktualną dostępność produktów.
+                order.basket = state.stock;
+                std::snprintf(event, sizeof(event), "Brak produktu: klient=%ld, produkt=%s",
+                              static_cast<long>(order.client), menu[i].code);
+                const bool logged = log_event(logger, "kasa", event);
+                return unlock_state(logger.semaphore_id) && logged;
             }
         }
         for (int i = 0; i < container_count; ++i) {
@@ -132,8 +139,34 @@ namespace {
         }
 
         const long reply_type = receipt_type(order.client);
+        const long client_type = cash_register_count + register_number;
         if (order.stage == OrderStage::unavailable) {
-            return send_message(queue_id, reply_type, order);
+            OrderData change{};
+            if (!send_message(queue_id, reply_type, order)
+                || !receive_message(queue_id, client_type, change)) {
+                return false;
+            }
+            if (change.client != order.client
+                || (change.stage != OrderStage::replacement && change.stage != OrderStage::cancelled)) {
+                std::fprintf(stderr, "Nieprawidłowa odpowiedź na brak produktu.\n");
+                return false;
+            }
+            if (change.stage == OrderStage::cancelled) {
+                return send_message(queue_id, reply_type, change);
+            }
+            order = change;
+            order.amount = basket_price(order);
+            if (order.amount == 0) {
+                std::fprintf(stderr, "Nieprawidłowy koszyk po zmianie.\n");
+                return false;
+            }
+            if (!reserve_basket(state, logger, register_number, order)) {
+                return false;
+            }
+            if (order.stage == OrderStage::unavailable) {
+                order.stage = OrderStage::cancelled;
+                return send_message(queue_id, reply_type, order);
+            }
         }
 
         char event[128];
@@ -143,7 +176,7 @@ namespace {
             return false;
         }
         OrderData payment{};
-        if (!receive_message(queue_id, cash_register_count + register_number, payment)) {
+        if (!receive_message(queue_id, client_type, payment)) {
             return false;
         }
         if (payment.stage != OrderStage::payment || payment.client != order.client || payment.amount != order.amount) {
@@ -158,6 +191,33 @@ namespace {
                       register_number, static_cast<long>(order.client), order.amount);
         order.stage = OrderStage::receipt;
         return log_event(logger, "kasa", event) && send_message(queue_id, reply_type, order);
+    }
+
+    bool replace_missing_items(OrderData& order, const OrderData& available, std::mt19937& random) {
+        int missing = 0;
+        for (int i = 0; i < container_count; ++i) {
+            if (order.basket[i] > available.basket[i]) {
+                missing += order.basket[i] - available.basket[i];
+                order.basket[i] = available.basket[i];
+            }
+        }
+
+        while (missing > 0) {
+            int candidates[container_count];
+            int count = 0;
+            for (int i = 0; i < container_count; ++i) {
+                if (order.basket[i] < available.basket[i]) {
+                    candidates[count++] = i;
+                }
+            }
+            if (count == 0) {
+                return false;
+            }
+            std::uniform_int_distribution<int> pick(0, count - 1);
+            ++order.basket[candidates[pick(random)]];
+            --missing;
+        }
+        return true;
     }
 
     bool order_and_pay(SharedState& state, const Logger& logger, int queue_id, int visit_number) {
@@ -181,13 +241,26 @@ namespace {
         }
         const long reply_type = receipt_type(order.client);
         OrderData reply{};
-        if (!receive_message(queue_id, reply_type, reply)) {
+        if (!receive_message(queue_id, reply_type, reply) || reply.client != order.client) {
             return false;
         }
         if (reply.stage == OrderStage::unavailable) {
-            return log_event(logger, "klient", "Brak produktu: zamówienie anulowane");
+            const bool replaced = replace_missing_items(order, reply, random);
+            order.stage = replaced ? OrderStage::replacement : OrderStage::cancelled;
+            if (replaced && !log_event(logger, "klient", "Zmiana koszyka: wybrano zamienniki")) {
+                return false;
+            }
+            if (!send_message(queue_id, cash_register_count + register_number, order)
+                || !receive_message(queue_id, reply_type, reply) || reply.client != order.client) {
+                return false;
+            }
+            if (reply.stage == OrderStage::cancelled) {
+                return log_event(logger, "klient", replaced
+                    ? "Rezygnacja: zamiennik już niedostępny"
+                    : "Rezygnacja: brak zamiennika");
+            }
         }
-        if (reply.stage != OrderStage::price || reply.client != order.client || reply.amount != basket_price(order)) {
+        if (reply.stage != OrderStage::price || reply.basket != order.basket || reply.amount != basket_price(order)) {
             std::fprintf(stderr, "Nieprawidłowa wycena zamówienia.\n");
             return false;
         }
