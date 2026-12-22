@@ -191,7 +191,7 @@ namespace {
             if (now >= context.closing_ms) {
                 // Po Tk zostaw kasy czynne, aż wszyscy wpuszczeni klienci skończą.
                 if (!cash_registers_closed && children.size() == cash_register_count) {
-                    if (!close_cash_registers(context.ipc.queue_id)) {
+                    if (!close_cash_registers(context.ipc.queue_id, context.ipc.semaphore_id)) {
                         return EXIT_FAILURE;
                     }
                     cash_registers_closed = true;
@@ -274,7 +274,10 @@ int run_role(
     if (role == "kucharz") {
         finished = run_kitchen(shared_memory, logger, closing_ms);
     } else if (role == "klient") {
-        finished = visit_restaurant(shared_memory, logger, number, closing_ms, queue, visit);
+        // Każda rozpoczęta wizyta o numerze podzielnym przez 101 ma pierwszeństwo.
+        const bool priority = visit % 101 == 0;
+        finished = (!priority || log_event(logger, "klient", "Klient z pierwszeństwem"))
+            && visit_restaurant(shared_memory, logger, number, closing_ms, queue, visit, priority);
     } else {
         finished = run_cash_register(shared_memory, logger, queue, number);
     }

@@ -20,7 +20,7 @@ namespace {
     };
 
     long receipt_type(pid_t client) {
-        return 2L * cash_register_count + client;
+        return 3L * cash_register_count + client;
     }
 
     bool send_message(int queue_id, long type, const OrderData& data, int flags = 0) {
@@ -34,12 +34,15 @@ namespace {
         return true;
     }
 
-    bool receive_message(int queue_id, long type, OrderData& data) {
-        Message message{};
+    ssize_t read_message(int queue_id, long type, Message& message, int flags) {
         ssize_t size;
         do {
-            size = msgrcv(queue_id, &message, sizeof(message.data), type, 0);
+            size = msgrcv(queue_id, &message, sizeof(message.data), type, flags);
         } while (size == -1 && errno == EINTR);
+        return size;
+    }
+
+    bool decode_message(const Message& message, ssize_t size, OrderData& data) {
         if (size == -1) {
             std::perror("msgrcv");
             return false;
@@ -52,7 +55,15 @@ namespace {
         return true;
     }
 
-    int choose_register(SharedState& state, const Logger& logger) {
+    bool receive_message(int queue_id, long type, OrderData& data) {
+        Message message{};
+        const auto size = read_message(queue_id, type, message, 0);
+        return decode_message(message, size, data);
+    }
+
+    int enqueue_order(
+        SharedState& state, const Logger& logger, int queue_id, const OrderData& order, bool priority
+    ) {
         if (!lock_state(logger.semaphore_id)) {
             return 0;
         }
@@ -67,9 +78,39 @@ namespace {
         char event[96];
         std::snprintf(event, sizeof(event), "Kolejka: kasa=%d, oczekujący=%d",
                       shortest + 1, state.waiting[shortest]);
-        const bool logged = log_event(logger, "klient", event);
+        const int number = shortest + 1;
+        const long type = number + (priority ? cash_register_count : 0);
+        // Miejsce w kolejce zarezerwowano przed przejęciem blokady stanu.
+        const bool sent = log_event(logger, "klient", event) && send_message(queue_id, type, order, IPC_NOWAIT)
+            && notify_cash_register(logger.semaphore_id, number);
         const bool unlocked = unlock_state(logger.semaphore_id);
-        return logged && unlocked ? shortest + 1 : 0;
+        return sent && unlocked ? number : 0;
+    }
+
+    bool take_order(SharedState& state, const Logger& logger, int queue_id, int number, OrderData& order) {
+        if (!wait_for_order(logger.semaphore_id, number) || !lock_state(logger.semaphore_id)) {
+            return false;
+        }
+        Message message{};
+        auto size = read_message(queue_id, cash_register_count + number, message, IPC_NOWAIT);
+        const bool priority = size >= 0;
+        if (size == -1 && errno == ENOMSG) {
+            size = read_message(queue_id, number, message, IPC_NOWAIT);
+        }
+        bool success = decode_message(message, size, order);
+        if (success && order.stage == OrderStage::order) {
+            --state.waiting[number - 1];
+            char event[128];
+            std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
+                          number, static_cast<long>(order.client), state.waiting[number - 1]);
+            success = log_event(logger, "kasa", event);
+            if (success && priority) {
+                std::snprintf(event, sizeof(event), "Pierwszeństwo przy kasie: kasa=%d, klient=%ld",
+                              number, static_cast<long>(order.client));
+                success = log_event(logger, "kasa", event);
+            }
+        }
+        return unlock_state(logger.semaphore_id) && success;
     }
 
     int basket_price(const OrderData& order) {
@@ -86,20 +127,11 @@ namespace {
         return items <= max_order_items ? price : 0;
     }
 
-    bool reserve_basket(SharedState& state, const Logger& logger, int register_number, OrderData& order) {
+    bool reserve_basket(SharedState& state, const Logger& logger, OrderData& order) {
         if (!lock_state(logger.semaphore_id)) {
             return false;
         }
         char event[128];
-        if (order.stage == OrderStage::order) {
-            --state.waiting[register_number - 1];
-            std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
-                          register_number, static_cast<long>(order.client), state.waiting[register_number - 1]);
-            if (!log_event(logger, "kasa", event)) {
-                unlock_state(logger.semaphore_id);
-                return false;
-            }
-        }
         for (int i = 0; i < container_count; ++i) {
             if (state.stock[i] < order.basket[i]) {
                 order.stage = OrderStage::unavailable;
@@ -134,12 +166,12 @@ namespace {
             std::fprintf(stderr, "Nieprawidłowy komunikat zamówienia.\n");
             return false;
         }
-        if (!reserve_basket(state, logger, register_number, order)) {
+        if (!reserve_basket(state, logger, order)) {
             return false;
         }
 
         const long reply_type = receipt_type(order.client);
-        const long client_type = cash_register_count + register_number;
+        const long client_type = 2L * cash_register_count + register_number;
         if (order.stage == OrderStage::unavailable) {
             OrderData change{};
             if (!send_message(queue_id, reply_type, order)
@@ -160,7 +192,7 @@ namespace {
                 std::fprintf(stderr, "Nieprawidłowy koszyk po zmianie.\n");
                 return false;
             }
-            if (!reserve_basket(state, logger, register_number, order)) {
+            if (!reserve_basket(state, logger, order)) {
                 return false;
             }
             if (order.stage == OrderStage::unavailable) {
@@ -220,12 +252,7 @@ namespace {
         return true;
     }
 
-    bool order_and_pay(SharedState& state, const Logger& logger, int queue_id, int visit_number) {
-        const int register_number = choose_register(state, logger);
-        if (register_number == 0) {
-            return false;
-        }
-
+    bool order_and_pay(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority) {
         OrderData order{OrderStage::order, getpid(), {}, 0};
         std::seed_seq seed{state.seed, static_cast<unsigned int>(visit_number)};
         std::mt19937 random(seed);
@@ -236,9 +263,11 @@ namespace {
             ++order.basket[product(random)];
         }
 
-        if (!send_message(queue_id, register_number, order)) {
+        const int register_number = enqueue_order(state, logger, queue_id, order, priority);
+        if (register_number == 0) {
             return false;
         }
+        const long client_type = 2L * cash_register_count + register_number;
         const long reply_type = receipt_type(order.client);
         OrderData reply{};
         if (!receive_message(queue_id, reply_type, reply) || reply.client != order.client) {
@@ -250,7 +279,7 @@ namespace {
             if (replaced && !log_event(logger, "klient", "Zmiana koszyka: wybrano zamienniki")) {
                 return false;
             }
-            if (!send_message(queue_id, cash_register_count + register_number, order)
+            if (!send_message(queue_id, client_type, order)
                 || !receive_message(queue_id, reply_type, reply) || reply.client != order.client) {
                 return false;
             }
@@ -267,7 +296,7 @@ namespace {
 
         reply.stage = OrderStage::payment;
         const int amount = reply.amount;
-        if (!send_message(queue_id, cash_register_count + register_number, reply)
+        if (!send_message(queue_id, client_type, reply)
             || !receive_message(queue_id, reply_type, reply)) {
             return false;
         }
@@ -283,7 +312,7 @@ namespace {
     bool serve_queue(SharedState& state, const Logger& logger, int queue_id, int register_number) {
         while (true) {
             OrderData order{};
-            if (!receive_message(queue_id, register_number, order)) {
+            if (!take_order(state, logger, queue_id, register_number, order)) {
                 return false;
             }
             if (order.stage == OrderStage::closing) {
@@ -296,11 +325,11 @@ namespace {
     }
 } // namespace
 
-bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number) {
+bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority) {
     if (!reserve_order_slot(logger.semaphore_id)) {
         return false;
     }
-    const bool success = order_and_pay(state, logger, queue_id, visit_number);
+    const bool success = order_and_pay(state, logger, queue_id, visit_number, priority);
     return release_order_slot(logger.semaphore_id) && success;
 }
 
@@ -313,10 +342,10 @@ bool run_cash_register(int shared_id, const Logger& logger, int queue_id, int re
     return detach_state(state) && success;
 }
 
-bool close_cash_registers(int queue_id) {
+bool close_cash_registers(int queue_id, int semaphore_id) {
     const OrderData message{OrderStage::closing, 0, {}, 0};
     for (int number = 1; number <= cash_register_count; ++number) {
-        if (!send_message(queue_id, number, message, IPC_NOWAIT)) {
+        if (!send_message(queue_id, number, message, IPC_NOWAIT) || !notify_cash_register(semaphore_id, number)) {
             return false;
         }
     }

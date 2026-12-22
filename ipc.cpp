@@ -13,7 +13,9 @@ namespace {
     constexpr unsigned short state_semaphore = 0;
     constexpr unsigned short log_semaphore = 1;
     constexpr unsigned short first_entry_gate = 2;
-    constexpr unsigned short order_slots = first_entry_gate + max_group_size;
+    constexpr unsigned short order_slots = first_entry_gate + 2 * max_group_size;
+    constexpr unsigned short first_cash_signal = order_slots + 1;
+    constexpr int semaphore_count = first_cash_signal + cash_register_count;
 
     union semun {
         int val;
@@ -22,13 +24,13 @@ namespace {
         seminfo* __buf;
     };
 
-    unsigned short entry_gate(int group_size) {
-        return first_entry_gate + group_size - 1;
+    unsigned short entry_gate(int group_size, bool priority) {
+        return first_entry_gate + group_size - 1 + (priority ? max_group_size : 0);
     }
 
-    bool change_semaphore(int semaphore_id, unsigned short number, short change) {
+    bool change_semaphore(int semaphore_id, unsigned short number, short change, short flags = SEM_UNDO) {
         // SEM_UNDO zwalnia blokadę, także gdy proces zakończy się przed odblokowaniem.
-        sembuf operation{number, change, SEM_UNDO};
+        sembuf operation{number, change, flags};
         while (semop(semaphore_id, &operation, 1) == -1) {
             if (errno != EINTR) {
                 std::perror("semop");
@@ -87,15 +89,16 @@ bool create_ipc(IpcResources& ipc, const Config& config) {
         return false;
     }
 
-    ipc.semaphore_id = semget(IPC_PRIVATE, order_slots + 1, IPC_CREAT | 0600);
+    ipc.semaphore_id = semget(IPC_PRIVATE, semaphore_count, IPC_CREAT | 0600);
     if (ipc.semaphore_id == -1) {
         std::perror("semget");
         return false;
     }
 
-    unsigned short initial_values[order_slots + 1]{1, 1};
+    unsigned short initial_values[semaphore_count]{1, 1};
     for (int group = 1; group <= max_group_size; ++group) {
-        initial_values[entry_gate(group)] = group > config.capacity;
+        initial_values[entry_gate(group, false)] = group > config.capacity;
+        initial_values[entry_gate(group, true)] = group > config.capacity;
     }
     initial_values[order_slots] = static_cast<unsigned short>(std::min<unsigned long>(slots, 64));
     semun settings{};
@@ -115,24 +118,34 @@ bool unlock_state(int semaphore_id) {
     return change_semaphore(semaphore_id, state_semaphore, 1);
 }
 
-bool update_entry_gates(int semaphore_id, int old_free, int new_free) {
-    // Bramka grupy ma wartość 0, gdy w lokalu są dla niej miejsca.
-    for (int group = 1; group <= max_group_size; ++group) {
-        if ((group <= old_free) == (group <= new_free)) {
-            continue;
+bool priority_group_fits(const SharedState& state) {
+    const int free_places = state.capacity - state.people_inside;
+    for (int group = 1; group <= std::min(max_group_size, free_places); ++group) {
+        if (state.priority_at_entry[group - 1] > 0) {
+            return true;
         }
-        semun settings{};
-        settings.val = group > new_free;
-        if (semctl(semaphore_id, entry_gate(group), SETVAL, settings) == -1) {
-            std::perror("semctl SETVAL bramka");
-            return false;
+    }
+    return false;
+}
+
+bool update_entry_gates(int semaphore_id, const SharedState& state) {
+    const int free_places = state.capacity - state.people_inside;
+    const bool priority_fits = priority_group_fits(state);
+    for (bool priority : {false, true}) {
+        for (int group = 1; group <= max_group_size; ++group) {
+            semun settings{};
+            settings.val = group > free_places || (!priority && priority_fits);
+            if (semctl(semaphore_id, entry_gate(group, priority), SETVAL, settings) == -1) {
+                std::perror("semctl SETVAL bramka");
+                return false;
+            }
         }
     }
     return true;
 }
 
-EntryWait wait_for_entry(int semaphore_id, int group_size, long long closing_ms) {
-    sembuf operation{entry_gate(group_size), 0, 0};
+EntryWait wait_for_entry(int semaphore_id, int group_size, bool priority, long long closing_ms) {
+    sembuf operation{entry_gate(group_size, priority), 0, 0};
     while (true) {
         const long long now = monotonic_ms();
         if (now == -1) {
@@ -203,4 +216,12 @@ bool reserve_order_slot(int semaphore_id) {
 
 bool release_order_slot(int semaphore_id) {
     return change_semaphore(semaphore_id, order_slots, 1);
+}
+
+bool notify_cash_register(int semaphore_id, int register_number) {
+    return change_semaphore(semaphore_id, first_cash_signal + register_number - 1, 1, 0);
+}
+
+bool wait_for_order(int semaphore_id, int register_number) {
+    return change_semaphore(semaphore_id, first_cash_signal + register_number - 1, -1, 0);
 }

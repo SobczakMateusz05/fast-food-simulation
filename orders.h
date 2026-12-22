@@ -19,6 +19,6 @@ struct OrderData {
     int amount;
 };
 
-bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number);
+bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority);
 bool run_cash_register(int shared_id, const Logger& logger, int queue_id, int register_number);
-bool close_cash_registers(int queue_id);
+bool close_cash_registers(int queue_id, int semaphore_id);
