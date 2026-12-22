@@ -9,8 +9,10 @@ struct SharedState;
 
 constexpr int cash_register_count = 4;
 constexpr int active_cash_registers = 2;
+constexpr int restroom_fee_grosze = 500;
 
-enum class OrderStage { order, price, unavailable, replacement, cancelled, payment, receipt, closing };
+enum class OrderStage { order, price, unavailable, replacement, cancelled, payment, receipt, closing, restroom_fee };
+enum class Purchase { meal, restroom };
 
 struct OrderData {
     OrderStage stage;
@@ -19,6 +21,9 @@ struct OrderData {
     int amount;
 };
 
-bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority);
+bool place_order(
+    SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority,
+    Purchase purchase, bool& paid
+);
 bool run_cash_register(int shared_id, const Logger& logger, int queue_id, int register_number);
 bool close_cash_registers(int queue_id, int semaphore_id);

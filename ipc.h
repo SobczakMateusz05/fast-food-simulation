@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "orders.h"
+#include "restrooms.h"
 
 constexpr int max_group_size = 4;
 
@@ -15,6 +16,7 @@ struct SharedState {
     std::array<int, cash_register_count> waiting{};
     int next_register = 0;
     std::array<int, max_group_size> priority_at_entry{};
+    std::array<int, restroom_limits.size()> restroom_occupancy{};
 };
 
 enum class EntryWait { ready, closed, error };
@@ -42,3 +44,5 @@ bool reserve_order_slot(int semaphore_id);
 bool release_order_slot(int semaphore_id);
 bool notify_cash_register(int semaphore_id, int register_number);
 bool wait_for_order(int semaphore_id, int register_number);
+bool enter_restroom(int semaphore_id, Restroom restroom);
+bool leave_restroom(int semaphore_id, Restroom restroom);

@@ -98,7 +98,7 @@ namespace {
             size = read_message(queue_id, number, message, IPC_NOWAIT);
         }
         bool success = decode_message(message, size, order);
-        if (success && order.stage == OrderStage::order) {
+        if (success && (order.stage == OrderStage::order || order.stage == OrderStage::restroom_fee)) {
             --state.waiting[number - 1];
             char event[128];
             std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
@@ -160,7 +160,43 @@ namespace {
         return unlock_state(logger.semaphore_id) && logged;
     }
 
+    bool collect_payment(
+        const Logger& logger, int queue_id, int register_number, OrderData order, bool restroom_fee
+    ) {
+        const long reply_type = receipt_type(order.client);
+        const long client_type = 2L * cash_register_count + register_number;
+        char event[128];
+        std::snprintf(event, sizeof(event), "%s: kasa=%d, klient=%ld, kwota=%d gr",
+                      restroom_fee ? "Wycena opłaty za łazienkę" : "Przyjęcie zamówienia",
+                      register_number, static_cast<long>(order.client), order.amount);
+        if (!log_event(logger, "kasa", event) || !send_message(queue_id, reply_type, order)) {
+            return false;
+        }
+        OrderData payment{};
+        if (!receive_message(queue_id, client_type, payment)) {
+            return false;
+        }
+        if (payment.stage != OrderStage::payment || payment.client != order.client || payment.amount != order.amount) {
+            std::fprintf(stderr, "Nieprawidłowy komunikat płatności.\n");
+            return false;
+        }
+        const long long now = monotonic_ms();
+        if (now == -1 || !sleep_until(now + payment_time_ms)) {
+            return false;
+        }
+        std::snprintf(event, sizeof(event), "%s: kasa=%d, klient=%ld, kwota=%d gr",
+                      restroom_fee ? "Opłata za łazienkę przyjęta" : "Płatność przyjęta",
+                      register_number, static_cast<long>(order.client), order.amount);
+        order.stage = OrderStage::receipt;
+        return log_event(logger, "kasa", event) && send_message(queue_id, reply_type, order);
+    }
+
     bool serve_order(SharedState& state, const Logger& logger, int queue_id, int register_number, OrderData order) {
+        if (order.stage == OrderStage::restroom_fee && order.client > 0) {
+            order.stage = OrderStage::price;
+            order.amount = restroom_fee_grosze;
+            return collect_payment(logger, queue_id, register_number, order, true);
+        }
         order.amount = basket_price(order);
         if (order.stage != OrderStage::order || order.client <= 0 || order.amount == 0) {
             std::fprintf(stderr, "Nieprawidłowy komunikat zamówienia.\n");
@@ -201,28 +237,7 @@ namespace {
             }
         }
 
-        char event[128];
-        std::snprintf(event, sizeof(event), "Przyjęcie zamówienia: kasa=%d, klient=%ld, kwota=%d gr",
-                      register_number, static_cast<long>(order.client), order.amount);
-        if (!log_event(logger, "kasa", event) || !send_message(queue_id, reply_type, order)) {
-            return false;
-        }
-        OrderData payment{};
-        if (!receive_message(queue_id, client_type, payment)) {
-            return false;
-        }
-        if (payment.stage != OrderStage::payment || payment.client != order.client || payment.amount != order.amount) {
-            std::fprintf(stderr, "Nieprawidłowy komunikat płatności.\n");
-            return false;
-        }
-        const long long now = monotonic_ms();
-        if (now == -1 || !sleep_until(now + payment_time_ms)) {
-            return false;
-        }
-        std::snprintf(event, sizeof(event), "Płatność przyjęta: kasa=%d, klient=%ld, kwota=%d gr",
-                      register_number, static_cast<long>(order.client), order.amount);
-        order.stage = OrderStage::receipt;
-        return log_event(logger, "kasa", event) && send_message(queue_id, reply_type, order);
+        return collect_payment(logger, queue_id, register_number, order, false);
     }
 
     bool replace_missing_items(OrderData& order, const OrderData& available, std::mt19937& random) {
@@ -252,15 +267,22 @@ namespace {
         return true;
     }
 
-    bool order_and_pay(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority) {
-        OrderData order{OrderStage::order, getpid(), {}, 0};
+    bool order_and_pay(
+        SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority,
+        Purchase purchase, bool& paid
+    ) {
+        const bool restroom_fee = purchase == Purchase::restroom;
+        const auto stage = restroom_fee ? OrderStage::restroom_fee : OrderStage::order;
+        OrderData order{stage, getpid(), {}, 0};
         std::seed_seq seed{state.seed, static_cast<unsigned int>(visit_number)};
         std::mt19937 random(seed);
         std::uniform_int_distribution<int> items(1, max_order_items);
         std::uniform_int_distribution<int> product(0, container_count - 1);
-        const int count = items(random);
-        for (int i = 0; i < count; ++i) {
-            ++order.basket[product(random)];
+        if (!restroom_fee) {
+            const int count = items(random);
+            for (int i = 0; i < count; ++i) {
+                ++order.basket[product(random)];
+            }
         }
 
         const int register_number = enqueue_order(state, logger, queue_id, order, priority);
@@ -273,7 +295,7 @@ namespace {
         if (!receive_message(queue_id, reply_type, reply) || reply.client != order.client) {
             return false;
         }
-        if (reply.stage == OrderStage::unavailable) {
+        if (!restroom_fee && reply.stage == OrderStage::unavailable) {
             const bool replaced = replace_missing_items(order, reply, random);
             order.stage = replaced ? OrderStage::replacement : OrderStage::cancelled;
             if (replaced && !log_event(logger, "klient", "Zmiana koszyka: wybrano zamienniki")) {
@@ -289,7 +311,8 @@ namespace {
                     : "Rezygnacja: brak zamiennika");
             }
         }
-        if (reply.stage != OrderStage::price || reply.basket != order.basket || reply.amount != basket_price(order)) {
+        const int expected_price = restroom_fee ? restroom_fee_grosze : basket_price(order);
+        if (reply.stage != OrderStage::price || reply.basket != order.basket || reply.amount != expected_price) {
             std::fprintf(stderr, "Nieprawidłowa wycena zamówienia.\n");
             return false;
         }
@@ -305,7 +328,10 @@ namespace {
             return false;
         }
         char event[96];
-        std::snprintf(event, sizeof(event), "Potwierdzenie płatności: kasa=%d, kwota=%d gr", register_number, amount);
+        std::snprintf(event, sizeof(event), "%s: kasa=%d, kwota=%d gr",
+                      restroom_fee ? "Potwierdzenie opłaty za łazienkę" : "Potwierdzenie płatności",
+                      register_number, amount);
+        paid = true;
         return log_event(logger, "klient", event);
     }
 
@@ -325,11 +351,15 @@ namespace {
     }
 } // namespace
 
-bool place_order(SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority) {
+bool place_order(
+    SharedState& state, const Logger& logger, int queue_id, int visit_number, bool priority,
+    Purchase purchase, bool& paid
+) {
+    paid = false;
     if (!reserve_order_slot(logger.semaphore_id)) {
         return false;
     }
-    const bool success = order_and_pay(state, logger, queue_id, visit_number, priority);
+    const bool success = order_and_pay(state, logger, queue_id, visit_number, priority, purchase, paid);
     return release_order_slot(logger.semaphore_id) && success;
 }
 

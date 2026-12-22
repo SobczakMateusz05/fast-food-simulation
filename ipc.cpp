@@ -15,7 +15,8 @@ namespace {
     constexpr unsigned short first_entry_gate = 2;
     constexpr unsigned short order_slots = first_entry_gate + 2 * max_group_size;
     constexpr unsigned short first_cash_signal = order_slots + 1;
-    constexpr int semaphore_count = first_cash_signal + cash_register_count;
+    constexpr unsigned short first_restroom = first_cash_signal + cash_register_count;
+    constexpr int semaphore_count = first_restroom + restroom_limits.size();
 
     union semun {
         int val;
@@ -101,6 +102,9 @@ bool create_ipc(IpcResources& ipc, const Config& config) {
         initial_values[entry_gate(group, true)] = group > config.capacity;
     }
     initial_values[order_slots] = static_cast<unsigned short>(std::min<unsigned long>(slots, 64));
+    for (std::size_t i = 0; i < restroom_limits.size(); ++i) {
+        initial_values[first_restroom + i] = restroom_limits[i];
+    }
     semun settings{};
     settings.array = initial_values;
     if (semctl(ipc.semaphore_id, 0, SETALL, settings) == -1) {
@@ -224,4 +228,12 @@ bool notify_cash_register(int semaphore_id, int register_number) {
 
 bool wait_for_order(int semaphore_id, int register_number) {
     return change_semaphore(semaphore_id, first_cash_signal + register_number - 1, -1, 0);
+}
+
+bool enter_restroom(int semaphore_id, Restroom restroom) {
+    return change_semaphore(semaphore_id, first_restroom + static_cast<int>(restroom), -1);
+}
+
+bool leave_restroom(int semaphore_id, Restroom restroom) {
+    return change_semaphore(semaphore_id, first_restroom + static_cast<int>(restroom), 1);
 }

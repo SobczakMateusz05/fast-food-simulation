@@ -2,9 +2,11 @@
 #include "ipc.h"
 #include "logger.h"
 #include "orders.h"
+#include "restrooms.h"
 #include "timing.h"
 
 #include <cstdio>
+#include <random>
 
 namespace {
     constexpr long long visit_duration_ms = 100;
@@ -64,6 +66,43 @@ namespace {
         return unlock_state(logger.semaphore_id) ? result : Admission::error;
     }
 
+    bool order_and_visit_restroom(
+        SharedState& state, const Logger& logger, int group, int queue_id, int visit_number, bool priority
+    ) {
+        bool bought_meal = false;
+        if (visit_number % 50 == 0) {
+            if (!log_event(logger, "klient", "Wizyta bez zamówienia")) {
+                return false;
+            }
+        } else if (!place_order(state, logger, queue_id, visit_number, priority, Purchase::meal, bought_meal)) {
+            return false;
+        }
+
+        std::seed_seq seed{state.seed, static_cast<unsigned int>(visit_number), 10U};
+        std::mt19937 random(seed);
+        std::bernoulli_distribution wants_restroom(1.0 / 3.0);
+        if (!wants_restroom(random)) {
+            return true;
+        }
+
+        std::bernoulli_distribution is_woman(0.5);
+        std::bernoulli_distribution choose_accessible(1.0 / 3.0);
+        const bool woman = is_woman(random);
+        Restroom restroom = woman ? Restroom::women : Restroom::men;
+        if (priority || ((woman || group > 1) && choose_accessible(random))) {
+            restroom = Restroom::accessible;
+        }
+
+        if (!bought_meal) {
+            bool paid_fee = false;
+            if (!place_order(state, logger, queue_id, visit_number, priority, Purchase::restroom, paid_fee)
+                || !paid_fee) {
+                return false;
+            }
+        }
+        return use_restroom(state, logger, restroom, !bought_meal);
+    }
+
     bool run_visit(
         SharedState& state, const Logger& logger, int group, long long closing_ms, int queue_id, int visit_number,
         bool priority
@@ -94,7 +133,7 @@ namespace {
         }
 
         const long long now = monotonic_ms();
-        const bool finished = now != -1 && place_order(state, logger, queue_id, visit_number, priority)
+        const bool finished = now != -1 && order_and_visit_restroom(state, logger, group, queue_id, visit_number, priority)
             && sleep_until(now + visit_duration_ms);
         if (!lock_state(logger.semaphore_id)) {
             return false;
