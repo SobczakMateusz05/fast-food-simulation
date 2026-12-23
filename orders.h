@@ -28,3 +28,4 @@ bool place_order(
 );
 bool run_cash_register(int shared_id, const Logger& logger, int queue_id, int register_number);
 bool close_cash_registers(int queue_id, int semaphore_id);
+int control_cash_registers(SharedState& state, const Logger& logger, bool open);

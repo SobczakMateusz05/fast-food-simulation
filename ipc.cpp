@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <new>
 #include <sys/msg.h>
@@ -212,6 +213,32 @@ bool lock_log(int semaphore_id) {
 
 bool unlock_log(int semaphore_id) {
     return change_semaphore(semaphore_id, log_semaphore, 1);
+}
+
+int lock_cash_control(int semaphore_id) {
+    sembuf operations[]{{state_semaphore, -1, SEM_UNDO}, {log_semaphore, -1, SEM_UNDO}};
+    const timespec timeout = milliseconds(50);
+    for (;;) {
+        sigset_t pending;
+        if (sigpending(&pending) == -1) {
+            std::perror("sigpending");
+            return -1;
+        }
+        if (sigismember(&pending, SIGINT) == 1) {
+            return SIGINT;
+        }
+        if (sigismember(&pending, SIGTERM) == 1) {
+            return SIGTERM;
+        }
+        // Kierownik sprawdza przerwanie także wtedy, gdy potomek trzyma blokadę.
+        if (semtimedop(semaphore_id, operations, 2, &timeout) == 0) {
+            return 0;
+        }
+        if (errno != EAGAIN && errno != EINTR) {
+            std::perror("semtimedop sterowanie kasami");
+            return -1;
+        }
+    }
 }
 
 bool reserve_order_slot(int semaphore_id) {

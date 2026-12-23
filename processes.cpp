@@ -56,10 +56,12 @@ namespace {
         return message.str();
     }
 
-    void stop_children(const std::vector<pid_t>& children) {
+    bool stop_children(const std::vector<pid_t>& children) {
+        bool stopped = true;
         for (const pid_t child : children) {
             if (kill(child, SIGKILL) == -1 && errno != ESRCH) {
                 std::perror("kill");
+                stopped = false;
             }
         }
 
@@ -67,13 +69,15 @@ namespace {
             while (waitpid(child, nullptr, 0) == -1) {
                 if (errno != EINTR) {
                     std::perror("waitpid");
+                    stopped = false;
                     break;
                 }
             }
         }
+        return stopped;
     }
 
-    bool reap_children(std::vector<pid_t>& children) {
+    int reap_children(std::vector<pid_t>& children) {
         while (!children.empty()) {
             int status = 0;
             const pid_t child = waitpid(-1, &status, WNOHANG);
@@ -85,7 +89,7 @@ namespace {
                     continue;
                 }
                 std::perror("waitpid");
-                return false;
+                return EXIT_FAILURE;
             }
 
             children.erase(std::find(children.begin(), children.end(), child));
@@ -96,13 +100,17 @@ namespace {
                     std::fprintf(stderr, "Kierownik: PID %ld zakończony z kodem %d.\n",
                                  static_cast<long>(child), WEXITSTATUS(status));
                 } else {
+                    const int signal = WTERMSIG(status);
+                    if (signal == SIGINT || signal == SIGTERM) {
+                        return 128 + signal;
+                    }
                     std::fprintf(stderr, "Kierownik: PID %ld zakończony sygnałem %d.\n",
-                                 static_cast<long>(child), WTERMSIG(status));
+                                 static_cast<long>(child), signal);
                 }
-                return false;
+                return EXIT_FAILURE;
             }
         }
-        return true;
+        return EXIT_SUCCESS;
     }
 
     struct ChildContext {
@@ -181,7 +189,11 @@ namespace {
         long long next = next_arrival(context, config, launched, random);
         bool cash_registers_closed = false;
 
-        while (reap_children(children)) {
+        for (;;) {
+            const int child_result = reap_children(children);
+            if (child_result != EXIT_SUCCESS) {
+                return child_result;
+            }
             const long long now = monotonic_ms();
             if (now == -1) {
                 return EXIT_FAILURE;
@@ -222,12 +234,17 @@ namespace {
             if (signal == SIGINT || signal == SIGTERM) {
                 return 128 + signal;
             }
+            if ((signal == SIGUSR1 || signal == SIGUSR2) && !cash_registers_closed) {
+                const int control_result = control_cash_registers(*context.ipc.state, context.logger, signal == SIGUSR1);
+                if (control_result != EXIT_SUCCESS) {
+                    return control_result;
+                }
+            }
             if (signal == -1 && errno != EINTR && errno != EAGAIN) {
                 std::perror("sigwaitinfo/sigtimedwait");
                 return EXIT_FAILURE;
             }
         }
-        return EXIT_FAILURE;
     }
 } // namespace
 
@@ -303,7 +320,8 @@ int run_restaurant(const Config& config) {
 
     sigset_t signals;
     if (sigemptyset(&signals) == -1 || sigaddset(&signals, SIGCHLD) == -1
-        || sigaddset(&signals, SIGINT) == -1 || sigaddset(&signals, SIGTERM) == -1) {
+        || sigaddset(&signals, SIGINT) == -1 || sigaddset(&signals, SIGTERM) == -1
+        || sigaddset(&signals, SIGUSR1) == -1 || sigaddset(&signals, SIGUSR2) == -1) {
         std::perror("sigemptyset/sigaddset");
         return EXIT_FAILURE;
     }
@@ -332,9 +350,16 @@ int run_restaurant(const Config& config) {
         }
     }
 
-    stop_children(children);
+    const bool stopped = stop_children(children);
     // Po zakończeniu potomków tylko kierownik dopisuje ostatnie wpisy.
     logger.semaphore_id = -1;
+    const bool evacuation = result == 128 + SIGINT;
+    if (evacuation && logger.fd != -1) {
+        log_event(logger, "kierownik", "Ewakuacja: polecenie SIGINT");
+    }
+    if (!stopped && result == EXIT_SUCCESS) {
+        result = EXIT_FAILURE;
+    }
     if (result == EXIT_SUCCESS) {
         char event[128];
         std::snprintf(event, sizeof(event), "Przyjścia: zaplanowane=%d, uruchomione=%d", config.visits, launched);
@@ -351,6 +376,11 @@ int run_restaurant(const Config& config) {
         result = EXIT_FAILURE;
     }
     if (logger.fd != -1) {
+        if (evacuation) {
+            log_event(logger, "kierownik", stopped && removed
+                ? "Ewakuacja zakończona: procesy zatrzymane, zasoby usunięte"
+                : "Ewakuacja zakończona z błędem sprzątania");
+        }
         char event[96];
         std::snprintf(event, sizeof(event), "%s. Kod zakończenia: %d",
                       removed ? "Usunięto zasoby IPC" : "Błąd sprzątania IPC", result);
@@ -361,9 +391,5 @@ int run_restaurant(const Config& config) {
         }
     }
 
-    if (sigprocmask(SIG_SETMASK, &previous_signals, nullptr) == -1) {
-        std::perror("sigprocmask");
-        return EXIT_FAILURE;
-    }
     return result;
 }

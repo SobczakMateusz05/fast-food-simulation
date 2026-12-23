@@ -44,6 +44,7 @@ EntryWait wait_for_entry(int semaphore_id, int group_size, bool priority, long l
 bool count_completed_role(int shared_id, int semaphore_id);
 bool lock_log(int semaphore_id);
 bool unlock_log(int semaphore_id);
+int lock_cash_control(int semaphore_id);
 bool reserve_order_slot(int semaphore_id);
 bool release_order_slot(int semaphore_id);
 bool notify_cash_register(int semaphore_id, int register_number);

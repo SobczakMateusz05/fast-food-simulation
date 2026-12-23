@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <sys/msg.h>
 #include <unistd.h>
@@ -71,17 +72,21 @@ namespace {
         return log_event(logger, "kasa", message);
     }
 
+    bool open_next_register(SharedState& state, const Logger& logger, bool manual) {
+        for (int i = 0; i < cash_register_count; ++i) {
+            if (state.cash_state[i] == CashState::closed) {
+                state.cash_state[i] = CashState::open;
+                return log_cash_change(state, logger, i, "Otwarcie kasy");
+            }
+        }
+        return !manual || log_event(logger, "kierownik", "Otwarcie pominięte: brak zamkniętej kasy");
+    }
+
     // Zmiany stanu kas i długości kolejek wykonujemy pod tą samą blokadą.
     bool open_if_needed(SharedState& state, const Logger& logger) {
         for (int i = 0; i < cash_register_count; ++i) {
             if (state.cash_state[i] == CashState::open && state.waiting[i] > queue_threshold) {
-                for (int j = 0; j < cash_register_count; ++j) {
-                    if (state.cash_state[j] == CashState::closed) {
-                        state.cash_state[j] = CashState::open;
-                        return log_cash_change(state, logger, j, "Otwarcie kasy");
-                    }
-                }
-                break;
+                return open_next_register(state, logger, false);
             }
         }
         return true;
@@ -95,7 +100,7 @@ namespace {
         return true;
     }
 
-    bool drain_if_needed(SharedState& state, const Logger& logger) {
+    bool drain_if_needed(SharedState& state, const Logger& logger, bool manual = false) {
         int waiting = 0;
         int open = 0;
         int shortest = -1;
@@ -108,7 +113,10 @@ namespace {
                 }
             }
         }
-        if (open <= minimum_cash_registers || waiting >= queue_threshold * (open - 1)) {
+        if (open <= minimum_cash_registers) {
+            return !manual || log_event(logger, "kierownik", "Wygaszanie pominięte: wymagane dwie czynne kasy");
+        }
+        if (!manual && waiting >= queue_threshold * (open - 1)) {
             return true;
         }
 
@@ -455,4 +463,22 @@ bool close_cash_registers(int queue_id, int semaphore_id) {
         }
     }
     return true;
+}
+
+int control_cash_registers(SharedState& state, const Logger& logger, bool open) {
+    const int lock_result = lock_cash_control(logger.semaphore_id);
+    if (lock_result != 0) {
+        return lock_result == -1 ? EXIT_FAILURE : 128 + lock_result;
+    }
+
+    // Kierownik trzyma już blokadę logu razem z blokadą stanu.
+    Logger locked_logger = logger;
+    locked_logger.semaphore_id = -1;
+    const bool logged = log_event(locked_logger, "kierownik", open ? "Polecenie SIGUSR1" : "Polecenie SIGUSR2");
+    const bool changed = logged && (open
+        ? open_next_register(state, locked_logger, true)
+        : drain_if_needed(state, locked_logger, true));
+    const bool log_unlocked = unlock_log(logger.semaphore_id);
+    const bool state_unlocked = unlock_state(logger.semaphore_id);
+    return changed && log_unlocked && state_unlocked ? EXIT_SUCCESS : EXIT_FAILURE;
 }
