@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "timing.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <random>
@@ -12,6 +13,7 @@
 
 namespace {
     constexpr int max_order_items = 3;
+    constexpr int queue_threshold = 7;
     constexpr long long payment_time_ms = 20;
 
     struct Message {
@@ -61,19 +63,79 @@ namespace {
         return decode_message(message, size, data);
     }
 
+    bool log_cash_change(const SharedState& state, const Logger& logger, int index, const char* event) {
+        const auto open = std::count(state.cash_state.begin(), state.cash_state.end(), CashState::open);
+        char message[128];
+        std::snprintf(message, sizeof(message), "%s: kasa=%d, oczekujący=%d, czynne=%d",
+                      event, index + 1, state.waiting[index], static_cast<int>(open));
+        return log_event(logger, "kasa", message);
+    }
+
+    // Zmiany stanu kas i długości kolejek wykonujemy pod tą samą blokadą.
+    bool open_if_needed(SharedState& state, const Logger& logger) {
+        for (int i = 0; i < cash_register_count; ++i) {
+            if (state.cash_state[i] == CashState::open && state.waiting[i] > queue_threshold) {
+                for (int j = 0; j < cash_register_count; ++j) {
+                    if (state.cash_state[j] == CashState::closed) {
+                        state.cash_state[j] = CashState::open;
+                        return log_cash_change(state, logger, j, "Otwarcie kasy");
+                    }
+                }
+                break;
+            }
+        }
+        return true;
+    }
+
+    bool finish_draining(SharedState& state, const Logger& logger, int index) {
+        if (state.cash_state[index] == CashState::draining && !state.cash_busy[index] && state.waiting[index] == 0) {
+            state.cash_state[index] = CashState::closed;
+            return log_cash_change(state, logger, index, "Zamknięcie kasy");
+        }
+        return true;
+    }
+
+    bool drain_if_needed(SharedState& state, const Logger& logger) {
+        int waiting = 0;
+        int open = 0;
+        int shortest = -1;
+        for (int i = 0; i < cash_register_count; ++i) {
+            waiting += state.waiting[i];
+            if (state.cash_state[i] == CashState::open) {
+                ++open;
+                if (shortest == -1 || state.waiting[i] <= state.waiting[shortest]) {
+                    shortest = i;
+                }
+            }
+        }
+        if (open <= minimum_cash_registers || waiting >= queue_threshold * (open - 1)) {
+            return true;
+        }
+
+        state.cash_state[shortest] = CashState::draining;
+        return log_cash_change(state, logger, shortest, "Wygaszanie kasy")
+            && finish_draining(state, logger, shortest);
+    }
+
     int enqueue_order(
         SharedState& state, const Logger& logger, int queue_id, const OrderData& order, bool priority
     ) {
         if (!lock_state(logger.semaphore_id)) {
             return 0;
         }
-        int shortest = state.next_register;
-        for (int i = 0; i < active_cash_registers; ++i) {
-            if (state.waiting[i] < state.waiting[shortest]) {
+        int shortest = -1;
+        for (int offset = 0; offset < cash_register_count; ++offset) {
+            const int i = (state.next_register + offset) % cash_register_count;
+            if (state.cash_state[i] == CashState::open
+                && (shortest == -1 || state.waiting[i] < state.waiting[shortest])) {
                 shortest = i;
             }
         }
-        state.next_register = (shortest + 1) % active_cash_registers;
+        if (shortest == -1) {
+            unlock_state(logger.semaphore_id);
+            return 0;
+        }
+        state.next_register = (shortest + 1) % cash_register_count;
         ++state.waiting[shortest];
         char event[96];
         std::snprintf(event, sizeof(event), "Kolejka: kasa=%d, oczekujący=%d",
@@ -82,7 +144,7 @@ namespace {
         const long type = number + (priority ? cash_register_count : 0);
         // Miejsce w kolejce zarezerwowano przed przejęciem blokady stanu.
         const bool sent = log_event(logger, "klient", event) && send_message(queue_id, type, order, IPC_NOWAIT)
-            && notify_cash_register(logger.semaphore_id, number);
+            && notify_cash_register(logger.semaphore_id, number) && open_if_needed(state, logger);
         const bool unlocked = unlock_state(logger.semaphore_id);
         return sent && unlocked ? number : 0;
     }
@@ -100,6 +162,7 @@ namespace {
         bool success = decode_message(message, size, order);
         if (success && (order.stage == OrderStage::order || order.stage == OrderStage::restroom_fee)) {
             --state.waiting[number - 1];
+            state.cash_busy[number - 1] = true;
             char event[128];
             std::snprintf(event, sizeof(event), "Obsługa zamówienia: kasa=%d, klient=%ld, oczekujący=%d",
                           number, static_cast<long>(order.client), state.waiting[number - 1]);
@@ -108,6 +171,9 @@ namespace {
                 std::snprintf(event, sizeof(event), "Pierwszeństwo przy kasie: kasa=%d, klient=%ld",
                               number, static_cast<long>(order.client));
                 success = log_event(logger, "kasa", event);
+            }
+            if (success) {
+                success = drain_if_needed(state, logger);
             }
         }
         return unlock_state(logger.semaphore_id) && success;
@@ -345,6 +411,15 @@ namespace {
                 return true;
             }
             if (!serve_order(state, logger, queue_id, register_number, order)) {
+                return false;
+            }
+            if (!lock_state(logger.semaphore_id)) {
+                return false;
+            }
+            const int index = register_number - 1;
+            state.cash_busy[index] = false;
+            const bool finished = finish_draining(state, logger, index);
+            if (!unlock_state(logger.semaphore_id) || !finished) {
                 return false;
             }
         }

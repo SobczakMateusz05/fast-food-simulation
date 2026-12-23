@@ -14,6 +14,10 @@ struct SharedState {
     std::array<int, container_count> stock;
     std::uint32_t seed;
     std::array<int, cash_register_count> waiting{};
+    std::array<CashState, cash_register_count> cash_state{
+        CashState::open, CashState::open, CashState::closed, CashState::closed
+    };
+    std::array<bool, cash_register_count> cash_busy{};
     int next_register = 0;
     std::array<int, max_group_size> priority_at_entry{};
     std::array<int, restroom_limits.size()> restroom_occupancy{};

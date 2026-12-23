@@ -8,11 +8,12 @@ struct Logger;
 struct SharedState;
 
 constexpr int cash_register_count = 4;
-constexpr int active_cash_registers = 2;
+constexpr int minimum_cash_registers = 2;
 constexpr int restroom_fee_grosze = 500;
 
 enum class OrderStage { order, price, unavailable, replacement, cancelled, payment, receipt, closing, restroom_fee };
 enum class Purchase { meal, restroom };
+enum class CashState { closed, open, draining };
 
 struct OrderData {
     OrderStage stage;
